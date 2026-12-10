@@ -267,7 +267,7 @@ static char kVCamProxyKey;
         VCamDelegateProxy *proxy = [[VCamDelegateProxy alloc] init];
         proxy.target = delegate;
         objc_setAssociatedObject(self, &kVCamProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        %orig(proxy, queue);
+        %orig((id<AVCaptureVideoDataOutputSampleBufferDelegate>)proxy, queue);
         return;
     }
     %orig;
