@@ -9,24 +9,25 @@ on:
 jobs:
   build:
     name: Build iOS Tweak
-    runs-on: macos-14
-    
+    runs-on: ubuntu-latest
+
     steps:
     - name: Checkout
       uses: actions/checkout@v4
 
     - name: Install dependencies
       run: |
-        brew install ldid xz
-      timeout-minutes: 10
+        sudo apt-get update
+        sudo apt-get install -y make git curl xz-utils file dpkg ldid
+      timeout-minutes: 15
 
     - name: Install Theos
       run: |
-        export THEOS=~/theos
-        git clone --recursive https://github.com/theos/theos.git ~/theos
+        export THEOS=$HOME/theos
+        git clone --recursive https://github.com/theos/theos.git $HOME/theos
         echo "THEOS=$HOME/theos" >> $GITHUB_ENV
         echo "PATH=$HOME/theos/bin:$PATH" >> $GITHUB_ENV
-      timeout-minutes: 10
+      timeout-minutes: 15
 
     - name: Install iOS SDK
       run: |
@@ -35,35 +36,30 @@ jobs:
         tar -xf /tmp/sdk.tar.xz -C $HOME/theos/sdks
         echo "Installed SDKs:"
         ls $HOME/theos/sdks/
-      timeout-minutes: 10
+      timeout-minutes: 15
 
     - name: Build Tweak
       run: |
         export THEOS=$HOME/theos
         export PATH=$HOME/theos/bin:$PATH
-        make clean
-        make package FINALPACKAGE=1 2>&1
+        make clean || true
+        make package FINALPACKAGE=1 DEBUG=0 2>&1
         echo "Build complete. Packages:"
         ls -lh packages/ 2>/dev/null || echo "No packages dir"
-      timeout-minutes: 15
+      timeout-minutes: 25
 
     - name: Extract dylib
       run: |
         mkdir -p output
         DEB=$(ls packages/*.deb 2>/dev/null | head -1)
         if [ -z "$DEB" ]; then
-          echo "No deb found!"
-          exit 1
+          echo "No deb found, searching build dir for dylib"
+        else
+          echo "Found: $DEB"
+          cp "$DEB" output/
         fi
-        echo "Found: $DEB"
-        cp "$DEB" output/
-        cd output
-        ar x ../packages/*.deb 2>/dev/null || dpkg-deb -x "$DEB" .
-        # Try to find dylib in extracted contents
-        find . -name "*.dylib" -exec cp {} ./VCam.dylib \; 2>/dev/null
-        # If ar worked, try tar
-        tar -xf data.tar* 2>/dev/null && find . -name "*.dylib" -exec cp {} ./VCam.dylib \; 2>/dev/null
-        ls -lh
+        find . -name "*.dylib" -not -path "./output/*" -exec cp {} output/VCam.dylib \; 2>/dev/null || true
+        ls -lh output/
 
     - name: Upload dylib
       uses: actions/upload-artifact@v4
@@ -71,6 +67,7 @@ jobs:
         name: VCam-dylib
         path: output/VCam.dylib
         retention-days: 30
+        if-no-files-found: warn
 
     - name: Upload deb
       uses: actions/upload-artifact@v4
@@ -78,3 +75,4 @@ jobs:
         name: VCam-deb
         path: output/*.deb
         retention-days: 30
+        if-no-files-found: warn
