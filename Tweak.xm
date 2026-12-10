@@ -29,6 +29,27 @@ static UIImage *g_fakeImage = nil;
 @implementation VCamFloatButton
 @end
 
+// 关键：只让悬浮球可点，window 其余区域必须把触摸穿透给下层 App
+@interface VCamOverlayWindow : UIWindow
+@property (nonatomic, weak) UIView *exemptView;
+@end
+
+@implementation VCamOverlayWindow
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *exempt = self.exemptView;
+    if (!exempt || exempt.hidden || exempt.alpha < 0.01) {
+        return nil;
+    }
+    CGPoint local = [exempt convertPoint:point fromView:self];
+    if ([exempt pointInside:local withEvent:event]) {
+        return [super hitTest:point withEvent:event];
+    }
+    return nil;   // 返回 nil → 事件继续派发给下面真正的 App 窗口
+}
+
+@end
+
 static void setupFloatButton(void);
 static void handlePanGesture(UIPanGestureRecognizer *gesture);
 static void handleTapGesture(UITapGestureRecognizer *gesture);
@@ -40,7 +61,8 @@ static void setupFloatButton() {
     CGRect screen = [UIScreen mainScreen].bounds;
     
     g_floatButton = [VCamFloatButton buttonWithType:UIButtonTypeSystem];
-    g_floatButton.frame = CGRectMake(screen.size.width - btnSize - 15, 100, btnSize, btnSize);
+    // 放在屏幕右侧中部，避开导航栏右上角的“完成/关闭/更多”按钮
+    g_floatButton.frame = CGRectMake(screen.size.width - btnSize - 10, screen.size.height * 0.30, btnSize, btnSize);
     g_floatButton.layer.cornerRadius = btnSize / 2.0;
     g_floatButton.layer.shadowColor = [UIColor blackColor].CGColor;
     g_floatButton.layer.shadowOffset = CGSizeMake(0, 2);
@@ -61,15 +83,26 @@ static void setupFloatButton() {
         initWithTarget:g_floatButton action:@selector(handleTap:)];
     [g_floatButton addGestureRecognizer:tap];
     
-    g_overlayWindow = [[UIWindow alloc] initWithFrame:screen];
-    g_overlayWindow.windowLevel = UIWindowLevelAlert + 100;
-    g_overlayWindow.hidden = NO;
-    g_overlayWindow.backgroundColor = [UIColor clearColor];
-    
     UIViewController *rootVC = [[UIViewController alloc] init];
     rootVC.view.backgroundColor = [UIColor clearColor];
     [rootVC.view addSubview:g_floatButton];
-    g_overlayWindow.rootViewController = rootVC;
+
+    VCamOverlayWindow *win = [[VCamOverlayWindow alloc] initWithFrame:screen];
+    win.exemptView = g_floatButton;
+    win.windowLevel = UIWindowLevelAlert + 100;
+    win.backgroundColor = [UIColor clearColor];
+    win.rootViewController = rootVC;
+    // iOS 13+ 必须绑定到当前活跃的 windowScene，否则可能出现 UI 卡死/事件异常
+    if (@available(iOS 13.0, *)) {
+        for (UIWindowScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (scene.activationState == UISceneActivationStateForegroundActive) {
+                win.windowScene = scene;
+                break;
+            }
+        }
+    }
+    win.hidden = NO;
+    g_overlayWindow = win;
     
     // Register selectors on the button class
     class_addMethod([g_floatButton class], @selector(handlePan:), 
@@ -160,7 +193,10 @@ static VCamImagePickerControllerDelegate *g_pickerDelegate = nil;
 
 static void handleTapGesture(UITapGestureRecognizer *gesture) {
     UIViewController *topVC = findTopViewController();
-    if (!topVC) return;
+    // 优先用 overlay window 自己的 rootVC：层级最高，且不依赖目标 App 的 VC 结构
+    UIViewController *presenter = g_overlayWindow.rootViewController ?: topVC;
+    if (presenter.presentedViewController) presenter = presenter.presentedViewController;
+    if (!presenter) return;
     
     NSString *asset = g_fakeJPEG.length ? @"照片素材已就绪"
                      : ([[MediaManager sharedManager] isRunning] ? @"视频素材已就绪" : @"未选择素材");
@@ -176,7 +212,7 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
         picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
         picker.mediaTypes = @[@"public.image"];
         picker.delegate = g_pickerDelegate;
-        [topVC presentViewController:picker animated:YES completion:nil];
+        [presenter presentViewController:picker animated:YES completion:nil];
     }]];
 
     [alert addAction:[UIAlertAction actionWithTitle:@"选择视频" 
@@ -189,7 +225,7 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
         picker.sourceType = UIImagePickerControllerSourceTypeSavedPhotosAlbum;
         picker.mediaTypes = @[@"public.movie"];
         picker.delegate = g_pickerDelegate;
-        [topVC presentViewController:picker animated:YES completion:nil];
+        [presenter presentViewController:picker animated:YES completion:nil];
     }]];
     
     [alert addAction:[UIAlertAction actionWithTitle:g_vcamEnabled ? @"关闭虚拟相机" : @"开启虚拟相机" 
@@ -213,8 +249,8 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
         alert.popoverPresentationController.sourceView = gesture.view;
         alert.popoverPresentationController.sourceRect = gesture.view.bounds;
     }
-    
-    [topVC presentViewController:alert animated:YES completion:nil];
+
+    [presenter presentViewController:alert animated:YES completion:nil];
 }
 
 // ============================================================================
