@@ -37,6 +37,11 @@ static UIImage *g_fakeImage = nil;
 @implementation VCamOverlayWindow
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    // 有 present 出来的界面（ActionSheet / 相册选择器）时，恢复正常命中，
+    // 否则这些弹层也会因为返回 nil 而点不动
+    if (self.rootViewController.presentedViewController) {
+        return [super hitTest:point withEvent:event];
+    }
     UIView *exempt = self.exemptView;
     if (!exempt || exempt.hidden || exempt.alpha < 0.01) {
         return nil;
