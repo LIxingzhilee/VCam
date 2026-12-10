@@ -9,7 +9,7 @@ on:
 jobs:
   build:
     name: Build iOS Tweak
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
     - name: Checkout
@@ -18,7 +18,10 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y make git curl xz-utils file dpkg ldid
+        sudo apt-get install -y make git curl xz-utils file dpkg
+        curl -fsSL https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64 -o /tmp/ldid
+        sudo install -m 0755 /tmp/ldid /usr/local/bin/ldid
+        ldid -v || true
       timeout-minutes: 15
 
     - name: Install Theos
