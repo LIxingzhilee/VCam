@@ -14,6 +14,10 @@ static BOOL g_vcamEnabled = NO;
 static UIWindow *g_overlayWindow = nil;
 static UIButton *g_floatButton = nil;
 
+// 照片模式素材（优先级高于视频帧）
+static NSData *g_fakeJPEG = nil;
+static UIImage *g_fakeImage = nil;
+
 // ============================================================================
 // MARK: - 悬浮按钮 UI
 // ============================================================================
@@ -115,7 +119,21 @@ static UIViewController *findTopViewController(void) {
 - (void)imagePickerController:(UIImagePickerController *)picker 
         didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey, id> *)info {
     [picker dismissViewControllerAnimated:YES completion:nil];
-    
+
+    // ---- 分支 1：选了照片（推荐，无损、最省事） ----
+    UIImage *pickedImage = info[UIImagePickerControllerOriginalImage];
+    if (pickedImage) {
+        g_fakeImage = pickedImage;
+        g_fakeJPEG = UIImageJPEGRepresentation(pickedImage, 0.96);
+        g_vcamEnabled = YES;
+        [[MediaManager sharedManager] stop];
+        if (g_floatButton) {
+            g_floatButton.backgroundColor = [UIColor colorWithRed:0.2 green:0.8 blue:0.4 alpha:0.9];
+        }
+        return;
+    }
+
+    // ---- 分支 2：选了视频（预览层替换 / 直播类场景） ----
     NSURL *url = info[UIImagePickerControllerMediaURL];
     if (!url) return;
     
@@ -144,11 +162,23 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
     UIViewController *topVC = findTopViewController();
     if (!topVC) return;
     
+    NSString *asset = g_fakeJPEG.length ? @"照片素材已就绪"
+                     : ([[MediaManager sharedManager] isRunning] ? @"视频素材已就绪" : @"未选择素材");
     UIAlertController *alert = [UIAlertController 
         alertControllerWithTitle:@"VCam" 
-        message:g_vcamEnabled ? @"虚拟相机已启用" : @"虚拟相机已关闭"
+        message:[NSString stringWithFormat:@"%@ · %@", g_vcamEnabled ? @"虚拟相机已开启" : @"虚拟相机已关闭", asset]
         preferredStyle:UIAlertControllerStyleActionSheet];
     
+    [alert addAction:[UIAlertAction actionWithTitle:@"选择照片（推荐）" 
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        
+        UIImagePickerController *picker = [[UIImagePickerController alloc] init];
+        picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
+        picker.mediaTypes = @[@"public.image"];
+        picker.delegate = g_pickerDelegate;
+        [topVC presentViewController:picker animated:YES completion:nil];
+    }]];
+
     [alert addAction:[UIAlertAction actionWithTitle:@"选择视频" 
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         
@@ -274,9 +304,34 @@ static char kVCamProxyKey;
 }
 %end
 
-// 拍照出口 1：AVCapturePhoto.fileDataRepresentation（iOS 10+ 主流路径）
+// 从 JPEG data 构造 CMSampleBuffer（供旧接口 AVCaptureStillImageOutput 回灌）
+static CMSampleBufferRef VCamSampleBufferFromJPEG(NSData *jpeg, size_t width, size_t height) {
+    if (!jpeg.length) return NULL;
+    CMBlockBufferRef block = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, jpeg.length,
+        kCFAllocatorDefault, NULL, 0, jpeg.length, 0, &block);
+    if (st != kCMBlockBufferNoErr || !block) return NULL;
+    CMBlockBufferReplaceDataBytes(jpeg.bytes, block, 0, jpeg.length);
+
+    CMVideoFormatDescriptionRef fd = NULL;
+    CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_JPEG,
+        (int32_t)(width ? width : 1280), (int32_t)(height ? height : 960), NULL, &fd);
+
+    CMSampleTimingInfo timing = { kCMTimeInvalid, kCMTimeZero, kCMTimeInvalid };
+    size_t sampleSize = jpeg.length;
+    CMSampleBufferRef sb = NULL;
+    CMSampleBufferCreate(kCFAllocatorDefault, block, true, NULL, NULL, fd,
+        1, 1, &timing, 1, &sampleSize, &sb);
+
+    if (fd) CFRelease(fd);
+    if (block) CFRelease(block);
+    return sb;
+}
+
+// 拍照出口 1：AVCapturePhoto 全系列取图接口（iOS 10+ 主流路径）
 %hook AVCapturePhoto
 - (NSData *)fileDataRepresentation {
+    if (g_vcamEnabled && g_fakeJPEG.length) return g_fakeJPEG;
     NSData *real = %orig;
     if (g_vcamEnabled && [[MediaManager sharedManager] isRunning]) {
         CMSampleBufferRef sb = [[MediaManager sharedManager] nextVideoFrame];
@@ -287,6 +342,43 @@ static char kVCamProxyKey;
         }
     }
     return real;
+}
+
+- (NSData *)fileDataRepresentationWithCustomizer:(id)customizer {
+    if (g_vcamEnabled && g_fakeJPEG.length) return g_fakeJPEG;
+    return %orig;
+}
+
+- (CGImageRef)CGImageRepresentation {
+    if (g_vcamEnabled && g_fakeImage) {
+        return CGImageRetain(g_fakeImage.CGImage);
+    }
+    return %orig;
+}
+
+- (CGImageRef)previewCGImageRepresentation {
+    if (g_vcamEnabled && g_fakeImage) {
+        return CGImageRetain(g_fakeImage.CGImage);
+    }
+    return %orig;
+}
+%end
+
+// 拍照出口 2：旧接口（部分老 App / 第三方相机库仍在用）
+%hook AVCaptureStillImageOutput
+- (void)captureStillImageAsynchronouslyFromConnection:(AVCaptureConnection *)connection
+                                    completionHandler:(void (^)(CMSampleBufferRef, NSError *))handler {
+    if (g_vcamEnabled && g_fakeJPEG.length && handler) {
+        size_t w = (size_t)(g_fakeImage.size.width * g_fakeImage.scale);
+        size_t h = (size_t)(g_fakeImage.size.height * g_fakeImage.scale);
+        CMSampleBufferRef sb = VCamSampleBufferFromJPEG(g_fakeJPEG, w, h);
+        if (sb) {
+            handler(sb, nil);
+            CFRelease(sb);
+            return;
+        }
+    }
+    %orig;
 }
 %end
 
