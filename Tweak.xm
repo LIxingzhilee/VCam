@@ -1,6 +1,8 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreImage/CoreImage.h>
+#import <objc/runtime.h>
 #import <substrate.h>
 #import "MediaManager.h"
 
@@ -189,6 +191,68 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
 // MARK: - Hook AVCaptureSession / Video Output
 // ============================================================================
 
+// 把当前媒体帧转成 JPEG，供拍照接口回灌
+static NSData *VCamJPEGFromSampleBuffer(CMSampleBufferRef sb) {
+    if (!sb) return nil;
+    CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
+    if (!pb) return nil;
+    CIImage *ci = [CIImage imageWithCVPixelBuffer:pb];
+    if (!ci) return nil;
+    static CIContext *ctx = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ctx = [CIContext contextWithOptions:nil];
+    });
+    CGImageRef cg = [ctx createCGImage:ci fromRect:ci.extent];
+    if (!cg) return nil;
+    UIImage *img = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return UIImageJPEGRepresentation(img, 0.92);
+}
+
+// 透明代理：把 App 自己的 sampleBuffer delegate 包一层，喂假帧
+@interface VCamDelegateProxy : NSObject
+@property (nonatomic, strong) id target;
+@end
+
+@implementation VCamDelegateProxy
+
+- (BOOL)respondsToSelector:(SEL)sel {
+    if (sel == @selector(captureOutput:didOutputSampleBuffer:fromConnection:)) return YES;
+    return [self.target respondsToSelector:sel];
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
+    return [self.target methodSignatureForSelector:sel];
+}
+
+- (void)forwardInvocation:(NSInvocation *)inv {
+    if (self.target) [inv invokeWithTarget:self.target];
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+           fromConnection:(AVCaptureConnection *)connection {
+
+    if (g_vcamEnabled && [[MediaManager sharedManager] isRunning]) {
+        CMSampleBufferRef fake = [[MediaManager sharedManager] nextVideoFrame];
+        if (fake) {
+            if ([self.target respondsToSelector:_cmd]) {
+                [self.target captureOutput:output didOutputSampleBuffer:fake fromConnection:connection];
+            }
+            CFRelease(fake);
+            return;
+        }
+    }
+    if ([self.target respondsToSelector:_cmd]) {
+        [self.target captureOutput:output didOutputSampleBuffer:sampleBuffer fromConnection:connection];
+    }
+}
+
+@end
+
+static char kVCamProxyKey;
+
 %group VCamHooks
 
 %hook AVCaptureSession
@@ -197,41 +261,37 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
 %end
 
 %hook AVCaptureVideoDataOutput
-- (void)setSampleBufferDelegate:(id<AVCaptureVideoDataOutputSampleBufferDelegate>)delegate 
+- (void)setSampleBufferDelegate:(id<AVCaptureVideoDataOutputSampleBufferDelegate>)delegate
                           queue:(dispatch_queue_t)queue {
-    %orig;
-}
-%end
-
-// Intercept frame delegate callback -> substitute with fake frames
-%hook NSObject
-- (void)captureOutput:(AVCaptureOutput *)output 
-    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer 
-           fromConnection:(AVCaptureConnection *)connection {
-    
-    if (g_vcamEnabled && [[MediaManager sharedManager] isRunning]) {
-        CMSampleBufferRef fakeFrame = [[MediaManager sharedManager] nextVideoFrame];
-        if (fakeFrame) {
-            %orig(output, fakeFrame, connection);
-            CFRelease(fakeFrame);
-            return;
-        }
+    if (delegate && ![delegate isKindOfClass:[VCamDelegateProxy class]]) {
+        VCamDelegateProxy *proxy = [[VCamDelegateProxy alloc] init];
+        proxy.target = delegate;
+        objc_setAssociatedObject(self, &kVCamProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        %orig(proxy, queue);
+        return;
     }
     %orig;
 }
 %end
 
-%hook AVCapturePhotoOutput
-- (void)capturePhotoWithSettings:(AVCapturePhotoSettings *)settings 
-                        delegate:(id<AVCapturePhotoCaptureDelegate>)delegate {
-    %orig;
+// 拍照出口 1：AVCapturePhoto.fileDataRepresentation（iOS 10+ 主流路径）
+%hook AVCapturePhoto
+- (NSData *)fileDataRepresentation {
+    NSData *real = %orig;
+    if (g_vcamEnabled && [[MediaManager sharedManager] isRunning]) {
+        CMSampleBufferRef sb = [[MediaManager sharedManager] nextVideoFrame];
+        if (sb) {
+            NSData *jpg = VCamJPEGFromSampleBuffer(sb);
+            CFRelease(sb);
+            if (jpg.length) return jpg;
+        }
+    }
+    return real;
 }
 %end
 
 %hook AVCaptureVideoPreviewLayer
-- (void)setSession:(AVCaptureSession *)session {
-    %orig;
-}
+- (void)setSession:(AVCaptureSession *)session { %orig; }
 %end
 
 %end // VCamHooks group
