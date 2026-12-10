@@ -18,7 +18,8 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y make git curl xz-utils file dpkg
+        sudo apt-get install -y build-essential fakeroot rsync curl perl git libxml2 file dpkg xz-utils unzip
+        sudo apt-get install -y libtinfo5 || true
         curl -fsSL https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64 -o /tmp/ldid
         sudo install -m 0755 /tmp/ldid /usr/local/bin/ldid
         ldid -v || true
@@ -26,11 +27,16 @@ jobs:
 
     - name: Install Theos
       run: |
-        export THEOS=$HOME/theos
         git clone --recursive https://github.com/theos/theos.git $HOME/theos
         echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-        echo "PATH=$HOME/theos/bin:$PATH" >> $GITHUB_ENV
+        echo "$HOME/theos/bin" >> $GITHUB_PATH
       timeout-minutes: 15
+
+    - name: Install iOS toolchain
+      run: |
+        curl -sL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz | tar -xJ -C $HOME/theos/toolchain/
+        ls -l $HOME/theos/toolchain/linux/iphone/bin/ | head -20
+      timeout-minutes: 20
 
     - name: Install iOS SDK
       run: |
