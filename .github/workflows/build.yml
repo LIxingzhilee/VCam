@@ -67,7 +67,19 @@ jobs:
           echo "Found: $DEB"
           cp "$DEB" output/
         fi
-        find . -name "*.dylib" -not -path "./output/*" -exec cp {} output/VCam.dylib \; 2>/dev/null || true
+        echo "--- per-arch artifacts ---"
+        find .theos -name "*.dylib" -exec ls -lh {} \; 2>/dev/null || true
+        A64=$(ls .theos/obj/arm64/VCam.dylib 2>/dev/null | head -1)
+        A64E=$(ls .theos/obj/arm64e/VCam.dylib 2>/dev/null | head -1)
+        LIPO=$(command -v llvm-lipo 2>/dev/null || ls $HOME/theos/toolchain/linux/iphone/bin/*lipo* 2>/dev/null | head -1)
+        echo "A64=$A64 A64E=$A64E LIPO=$LIPO"
+        if [ -n "$LIPO" ] && [ -f "$A64" ] && [ -f "$A64E" ]; then
+          $LIPO -create "$A64" "$A64E" -output output/VCam.dylib
+          echo "created universal dylib"
+        else
+          find . -name "*.dylib" -not -path "./output/*" -exec cp {} output/VCam.dylib \; 2>/dev/null || true
+          echo "fallback: single arch dylib"
+        fi
         ls -lh output/
 
     - name: Upload dylib
